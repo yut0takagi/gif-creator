@@ -25,7 +25,7 @@
 ## セットアップ
 
 ```bash
-git clone <このリポジトリのURL>
+git clone https://github.com/yut0takagi/gif-creator.git
 cd gif-creator
 python3 -m venv .venv
 ./.venv/bin/pip install -r requirements.txt
