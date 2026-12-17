@@ -1,93 +1,41 @@
-import io
-import re
-from pathlib import Path
+import os
 
 import streamlit as st
-from PIL import Image
+
+from gif_builder import TooLargeError, build_gif, get_preview_image, load_image_paths, natural_sort_key
+
+# 公開版（Cloud Run）では GIF_CREATOR_HOSTED=1 にする。サーバー上のフォルダを読ませず、
+# アップロードだけにする。メモリを使い切らないよう、出力と入力の大きさにも上限を付ける
+HOSTED = os.environ.get("GIF_CREATOR_HOSTED") == "1"
+# 出力の「1 コマのピクセル数 × 枚数」。480×270 px なら 770 枚ほど
+MAX_TOTAL_PIXELS = 100_000_000 if HOSTED else None
+# 入力 1 枚あたり。8K（7680×4320）より少し大きい程度まで
+MAX_IMAGE_PIXELS = 40_000_000 if HOSTED else None
 
 st.set_page_config(page_title="GIF Creator", page_icon="🎞️")
-
-SUPPORTED_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".webp", ".gif"}
-
-
-def natural_sort_key(name):
-    """img2 が img10 より前に来るよう、数字部分を数値として比較するソートキー。"""
-    return [int(chunk) if chunk.isdigit() else chunk.lower() for chunk in re.split(r"(\d+)", name)]
-
-
-def load_image_paths(folder_path):
-    folder = Path(folder_path)
-    if not folder.is_dir():
-        return []
-    paths = [p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in SUPPORTED_EXTENSIONS]
-    paths.sort(key=lambda p: natural_sort_key(p.name))
-    return paths
-
-
-def get_preview_image(src):
-    try:
-        img = Image.open(src)
-        img.load()
-    except Exception:
-        return None
-    finally:
-        if hasattr(src, "seek"):
-            src.seek(0)
-    return img
-
-
-def build_gif(sources, duration_ms, loop, resize_width, progress_callback=None):
-    frames = []
-    skipped = []
-    target_size = None
-    total = len(sources)
-
-    for i, src in enumerate(sources):
-        try:
-            img = Image.open(src)
-            img.load()
-        except Exception:
-            skipped.append(src.name)
-        else:
-            img = img.convert("RGB")
-            if target_size is None:
-                ratio = resize_width / img.width
-                target_size = (resize_width, max(1, round(img.height * ratio)))
-            if img.size != target_size:
-                img = img.resize(target_size, Image.LANCZOS)
-            frames.append(img)
-        if progress_callback:
-            progress_callback(i + 1, total)
-
-    if not frames:
-        return None, skipped
-
-    buffer = io.BytesIO()
-    frames[0].save(
-        buffer,
-        format="GIF",
-        save_all=True,
-        append_images=frames[1:],
-        duration=duration_ms,
-        loop=loop,
-        optimize=True,
-    )
-    buffer.seek(0)
-    return buffer, skipped
-
 
 st.title("🎞️ 画像 → アニメGIF 作成ツール")
 st.caption("複数の静止画をファイル名順に並べて、パラパラ漫画のようなアニメーションGIFを作ります。")
 
-input_mode = st.radio(
-    "画像の入力方法",
-    ["フォルダパス指定(大量枚数向け)", "ブラウザアップロード"],
-    horizontal=True,
-)
+UPLOAD_MODE = "ブラウザアップロード"
+FOLDER_MODE = "フォルダパス指定(大量枚数向け)"
+
+if HOSTED:
+    input_mode = UPLOAD_MODE
+    st.caption(
+        "公開版では画像のアップロードだけを受け付けます。"
+        "大量の枚数を扱うときは、手元で動かしてフォルダを指定してください。"
+    )
+else:
+    input_mode = st.radio(
+        "画像の入力方法",
+        [FOLDER_MODE, UPLOAD_MODE],
+        horizontal=True,
+    )
 
 sources = []
 
-if input_mode == "フォルダパス指定(大量枚数向け)":
+if input_mode == FOLDER_MODE:
     folder_path = st.text_input("画像フォルダのパス", placeholder="/path/to/images")
     if folder_path:
         sources = load_image_paths(folder_path)
@@ -114,7 +62,7 @@ if sources:
         if len(sources) > 50:
             st.caption(f"...ほか {len(sources) - 50} 件")
 
-    preview = get_preview_image(sources[0])
+    preview = get_preview_image(sources[0], max_image_pixels=MAX_IMAGE_PIXELS)
     if preview is not None:
         st.image(preview, caption="先頭フレームのプレビュー", width=240)
 
@@ -138,17 +86,27 @@ if sources:
             progress_bar.progress(done / total)
             status_text.text(f"処理中... {done}/{total}")
 
-        gif_buffer, skipped = build_gif(
-            sources,
-            duration_ms=duration_ms,
-            loop=int(loop_count),
-            resize_width=resize_width,
-            progress_callback=on_progress,
-        )
+        try:
+            gif_buffer, skipped = build_gif(
+                sources,
+                duration_ms=duration_ms,
+                loop=int(loop_count),
+                resize_width=resize_width,
+                progress_callback=on_progress,
+                max_total_pixels=MAX_TOTAL_PIXELS,
+                max_image_pixels=MAX_IMAGE_PIXELS,
+            )
+        except TooLargeError as e:
+            gif_buffer, skipped = None, []
+            too_large = str(e)
+        else:
+            too_large = None
         progress_bar.empty()
         status_text.empty()
 
-        if gif_buffer is None:
+        if too_large:
+            st.error(too_large)
+        elif gif_buffer is None:
             st.error("有効な画像を読み込めませんでした。")
         else:
             gif_bytes = gif_buffer.getvalue()
@@ -163,5 +121,7 @@ if sources:
                 file_name="output.gif",
                 mime="image/gif",
             )
+elif HOSTED:
+    st.info("画像をアップロードしてください。")
 else:
     st.info("画像フォルダのパスを入力するか、画像をアップロードしてください。")
