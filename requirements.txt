@@ -1,2 +1,2 @@
-streamlit
-pillow
+streamlit==1.68.0
+pillow==13.0.0
